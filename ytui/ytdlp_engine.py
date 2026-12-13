@@ -5,8 +5,11 @@ background after the UI is visible.
 """
 
 import re
+import threading
+import time
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, Tuple
+from urllib.parse import parse_qs, urlparse
 
 from .config import AppConfig, parse_rate_limit, sanitize_path, sanitize_sponsorblock_categories
 from .ffmpeg_utils import find_ffmpeg
@@ -16,24 +19,71 @@ from .formats import (
     ExtractionResult,
     SearchResultItem,
     format_duration,
+    normalize_url,
     parse_formats,
     playlist_preset_formats,
     requires_video_conversion,
 )
 
-# Verified YouTube player client fallback chains to avoid HTTP 403 Forbidden
+# Modern YouTube player client fallback chains (yt-dlp default prefers android_vr / web_safari)
 YOUTUBE_CLIENT_FALLBACKS: List[List[str]] = [
-    ["web_embedded", "android", "mweb"],
-    ["android", "mweb"],
-    ["tv_simply", "tv_downgraded", "android"],
-    ["mweb", "android"],
-    ["web", "android"],
+    ["default"],
+    ["android_vr"],
+    ["tv", "web_safari"],
+    ["web_embedded", "web"],
 ]
+
+EXTRACTION_CACHE_TTL = 300.0  # seconds
+EXTRACTION_CACHE_MAX = 32
+_extraction_cache: Dict[tuple, Tuple[float, ExtractionResult]] = {}
+_extraction_cache_lock = threading.Lock()
 
 LANG_CODE_RE = re.compile(r"[A-Za-z]{2,3}")
 _AUTH_COOKIES = {"LOGIN_INFO", "SID", "__Secure-3PSID", "HSID", "SSID", "SAPISID", "APISID"}
 _COOKIE_ERROR_HINTS = ("cookie", "dpapi", "decrypt", "keyring", "database is locked", "could not copy")
-_CLIENT_ERROR_HINTS = ("403", "forbidden", "sign in", "requested format is not available", "not available on this app")
+_CLIENT_ERROR_HINTS = (
+    "403",
+    "forbidden",
+    "sign in",
+    "not a bot",
+    "requested format is not available",
+    "no video formats found",
+    "only images are available",
+    "not available on this app",
+    "all player responses are invalid",
+    "failed to extract any player response",
+    "http error 429",
+)
+
+
+def is_youtube_url(url: Optional[str]) -> bool:
+    """Return True if url targets YouTube (or a ytsearch query)."""
+    if not url:
+        return False
+    stripped = url.strip()
+    if stripped.lower().startswith("ytsearch"):
+        return True
+    parsed = urlparse(stripped if "://" in stripped else f"https://{stripped}")
+    host = (parsed.hostname or "").lower()
+    return (
+        host in ("youtu.be", "youtube.com", "youtube-nocookie.com")
+        or host.endswith(".youtube.com")
+        or host.endswith(".youtube-nocookie.com")
+    )
+
+
+def is_youtube_mix_watch_url(url: str) -> bool:
+    """Return True for a YouTube video URL carrying an auto-generated Mix/Radio (&list=RD...) parameter."""
+    if not is_youtube_url(url):
+        return False
+    parsed = urlparse(url if "://" in url else f"https://{url}")
+    params = parse_qs(parsed.query)
+    list_ids = params.get("list") or []
+    if not list_ids or not any(lid.startswith("RD") for lid in list_ids):
+        return False
+    host = (parsed.hostname or "").lower()
+    has_video_id = bool(params.get("v")) or parsed.path.startswith("/shorts/") or (host == "youtu.be" and len(parsed.path.strip("/")) >= 6)
+    return has_video_id
 
 
 def is_cookie_error(err: BaseException) -> bool:
@@ -41,15 +91,56 @@ def is_cookie_error(err: BaseException) -> bool:
 
 
 def is_client_error(err: BaseException) -> bool:
-    """Errors that another YouTube player client may not hit."""
+    """Errors that another YouTube player client or fresh session may recover from."""
     return any(k in str(err).lower() for k in _CLIENT_ERROR_HINTS)
 
 
 def _short_reason(err: BaseException) -> str:
     text = str(err)
-    if "403" in text or "forbidden" in text.lower():
+    lower = text.lower()
+    if "403" in lower or "forbidden" in lower:
         return "HTTP 403 Forbidden"
+    if "not a bot" in lower:
+        return "YouTube bot check"
+    if "no video formats" in lower or "only images" in lower:
+        return "No playable formats from client"
     return text.replace("ERROR: ", "")[:100]
+
+
+def _with_youtube_args(
+    opts: Dict[str, Any],
+    yt_args: Dict[str, Any],
+    *,
+    use_remote_ejs: Optional[bool] = None,
+) -> Dict[str, Any]:
+    """Return a shallow copy of opts with merged extractor_args['youtube'] settings."""
+    merged_ext_args = dict(opts.get("extractor_args") or {})
+    merged_yt = dict(merged_ext_args.get("youtube") or {})
+    merged_yt.pop("player_client", None)
+    merged_yt.update(yt_args)
+    merged_ext_args["youtube"] = merged_yt
+    updated = {**opts, "extractor_args": merged_ext_args}
+    if use_remote_ejs is True:
+        updated["remote_components"] = ["ejs:github"]
+    elif use_remote_ejs is False:
+        updated.pop("remote_components", None)
+    return updated
+
+
+def _cache_key(url: str, config: Optional[AppConfig]) -> tuple:
+    if not config:
+        return (url, "", "", True)
+    cookie_key = ""
+    if config.cookies_file:
+        p = Path(config.cookies_file)
+        if p.is_file():
+            try:
+                cookie_key = f"file:{p}:{p.stat().st_mtime_ns}"
+            except OSError:
+                cookie_key = f"file:{p}"
+    elif config.browser_cookies != "none":
+        cookie_key = f"browser:{config.browser_cookies}"
+    return (url, cookie_key, config.proxy or "", bool(config.geo_bypass))
 
 
 def _subtitle_language_patterns(raw_languages: str, include_auto_generated: bool) -> List[str]:
@@ -86,22 +177,39 @@ class YtDlpEngine:
     YOUTUBE_CLIENT_FALLBACKS = YOUTUBE_CLIENT_FALLBACKS
 
     @staticmethod
+    def clear_extraction_cache() -> None:
+        """Clear cached format extraction results."""
+        with _extraction_cache_lock:
+            _extraction_cache.clear()
+
+    @staticmethod
     def base_options(config: Optional[AppConfig]) -> Dict[str, Any]:
         """Options shared by search, extraction, and downloads (auth, proxy, client selection)."""
         opts: Dict[str, Any] = {
             "quiet": True,
             "no_warnings": True,
-            "remote_components": ["ejs:github"],
-            "extractor_args": {"youtube": {"player_client": YOUTUBE_CLIENT_FALLBACKS[0]}},
+            "socket_timeout": 15,
         }
+        has_cookies = False
         if config:
             if config.cookies_file and Path(config.cookies_file).is_file():
                 opts["cookiefile"] = config.cookies_file
+                has_cookies = True
             elif config.browser_cookies != "none":
                 opts["cookiesfrombrowser"] = (config.browser_cookies,)
+                has_cookies = True
             if config.proxy:
                 opts["proxy"] = config.proxy
             opts["geo_bypass"] = config.geo_bypass
+
+        if has_cookies:
+            # Let yt-dlp choose its authenticated default clients (cookie-compatible).
+            opts["remote_components"] = ["ejs:github"]
+            opts["extractor_args"] = {"youtube": {"skip": ["translated_subs"]}}
+        else:
+            # Skipping HLS avoids slow JS player/challenge solving on normal videos (~3x faster)
+            # while keeping full HTTPS/DASH formats up to 4K via android_vr; fallbacks re-enable HLS.
+            opts["extractor_args"] = {"youtube": {"skip": ["hls", "translated_subs"]}}
         return opts
 
     @staticmethod
@@ -110,9 +218,10 @@ class YtDlpEngine:
         action: Callable[[Any], Any],
         should_stop: Callable[[], bool] = lambda: False,
         on_retry: Callable[[str], None] = lambda msg: None,
+        url: Optional[str] = None,
     ) -> Any:
-        """Run action(ydl), retrying without cookies on cookie errors and with other YouTube clients
-        on 403/sign-in errors. Re-raises the last error when every attempt fails."""
+        """Run action(ydl), retrying without cookies on cookie errors and with fallback YouTube
+        clients on 403/bot-check/no-formats errors. Re-raises the last error when every attempt fails."""
         import yt_dlp
 
         def attempt(attempt_opts: Dict[str, Any]) -> Any:
@@ -127,27 +236,60 @@ class YtDlpEngine:
         if not should_stop() and ("cookiefile" in opts or "cookiesfrombrowser" in opts) and is_cookie_error(last_error):
             on_retry("Browser cookies are locked or unreadable. Retrying without cookies...")
             opts = {k: v for k, v in opts.items() if k not in ("cookiefile", "cookiesfrombrowser")}
+            opts = _with_youtube_args(opts, {"skip": ["hls", "translated_subs"]}, use_remote_ejs=False)
             try:
                 return attempt(opts)
             except Exception as err:
                 last_error = err
 
-        if is_client_error(last_error):
-            for clients in YOUTUBE_CLIENT_FALLBACKS[1:]:
+        if (url is None or is_youtube_url(url)) and is_client_error(last_error):
+            has_cookies = "cookiefile" in opts or "cookiesfrombrowser" in opts
+            if has_cookies:
+                fallbacks = (
+                    ("tv, web_safari", {"player_client": ["tv", "web_safari"], "skip": ["translated_subs"]}, True),
+                    ("web, web_embedded", {"player_client": ["web", "web_embedded"], "skip": ["translated_subs"]}, True),
+                )
+            else:
+                fallbacks = (
+                    ("android_vr (fresh session)", {"player_client": ["android_vr"], "skip": ["hls", "translated_subs"]}, False),
+                    ("default (full)", {"skip": ["translated_subs"]}, True),
+                    ("tv, web_safari", {"player_client": ["tv", "web_safari"], "skip": ["translated_subs"]}, True),
+                    ("web_embedded, web", {"player_client": ["web_embedded", "web"], "skip": ["translated_subs"]}, True),
+                )
+            for label, yt_args, use_ejs in fallbacks:
                 if should_stop():
                     break
-                on_retry(f"{_short_reason(last_error)}. Retrying with {', '.join(clients)} client fallback...")
+                on_retry(f"{_short_reason(last_error)}. Retrying with {label} fallback...")
                 try:
-                    return attempt({**opts, "extractor_args": {"youtube": {"player_client": clients}}})
+                    return attempt(_with_youtube_args(opts, yt_args, use_remote_ejs=use_ejs))
                 except Exception as err:
                     last_error = err
         raise last_error
 
     @staticmethod
-    def search(query: str, max_results: int = 15, config: Optional[AppConfig] = None) -> List[SearchResultItem]:
+    def search(
+        query: str,
+        max_results: int = 15,
+        config: Optional[AppConfig] = None,
+        should_stop: Callable[[], bool] = lambda: False,
+        on_retry: Callable[[str], None] = lambda msg: None,
+    ) -> List[SearchResultItem]:
         """YouTube keyword search. Raises on network/extractor errors."""
-        opts = {**YtDlpEngine.base_options(config), "extract_flat": "in_playlist", "skip_download": True}
-        info = YtDlpEngine.run_with_fallbacks(opts, lambda ydl: ydl.extract_info(f"ytsearch{max_results}:{query}", download=False))
+        opts = {
+            **YtDlpEngine.base_options(config),
+            "extract_flat": "in_playlist",
+            "skip_download": True,
+            "retries": 2,
+            "extractor_retries": 1,
+        }
+        search_target = f"ytsearch{max_results}:{query}"
+        info = YtDlpEngine.run_with_fallbacks(
+            opts,
+            lambda ydl: ydl.extract_info(search_target, download=False),
+            should_stop=should_stop,
+            on_retry=on_retry,
+            url=search_target,
+        )
         results: List[SearchResultItem] = []
         for entry in (info or {}).get("entries") or []:
             if not entry:
@@ -231,10 +373,45 @@ class YtDlpEngine:
         return _cookie_result(True, "none", f"Extracted {count} cookies from {name} ({yt_count} YouTube cookies).", note, count, has_auth)
 
     @staticmethod
-    def extract_info(url: str, config: Optional[AppConfig] = None) -> ExtractionResult:
+    def extract_info(
+        url: str,
+        config: Optional[AppConfig] = None,
+        should_stop: Callable[[], bool] = lambda: False,
+        on_retry: Callable[[str], None] = lambda msg: None,
+        use_cache: bool = True,
+    ) -> ExtractionResult:
         """Extract metadata and selectable formats for a video or (flat) playlist URL."""
-        opts = {**YtDlpEngine.base_options(config), "skip_download": True, "extract_flat": "in_playlist"}
-        info = YtDlpEngine.run_with_fallbacks(opts, lambda ydl: ydl.extract_info(url, download=False))
+        normalized_url = normalize_url(url) or url.strip()
+        key = _cache_key(normalized_url, config)
+        now = time.monotonic()
+        if use_cache:
+            with _extraction_cache_lock:
+                cached = _extraction_cache.get(key)
+                if cached is not None:
+                    expires_at, result = cached
+                    if expires_at > now:
+                        return result
+                    _extraction_cache.pop(key, None)
+
+        opts: Dict[str, Any] = {
+            **YtDlpEngine.base_options(config),
+            "skip_download": True,
+            "extract_flat": "in_playlist",
+            "retries": 2,
+            "extractor_retries": 1,
+        }
+        if is_youtube_mix_watch_url(normalized_url):
+            # Auto-generated YouTube Radio/Mix (&list=RD...) on a video URL would otherwise
+            # paginate hundreds of tracks for 15+ seconds instead of extracting the video.
+            opts["noplaylist"] = True
+
+        info = YtDlpEngine.run_with_fallbacks(
+            opts,
+            lambda ydl: ydl.extract_info(normalized_url, download=False),
+            should_stop=should_stop,
+            on_retry=on_retry,
+            url=normalized_url,
+        )
         if not info:
             raise ValueError("Could not extract media metadata from URL")
 
@@ -280,8 +457,8 @@ class YtDlpEngine:
         if is_playlist and duration is None:
             duration = sum(it.duration for it in playlist_items if it.duration and it.duration > 0) or None
 
-        return ExtractionResult(
-            url=url,
+        result = ExtractionResult(
+            url=normalized_url,
             title=info.get("title") or "Untitled Media",
             uploader=info.get("uploader") or info.get("channel") or "Unknown",
             duration_str=format_duration(duration),
@@ -292,6 +469,19 @@ class YtDlpEngine:
             audio_formats=audio_formats,
             duration=duration,
         )
+        if use_cache:
+            expires_at = time.monotonic() + EXTRACTION_CACHE_TTL
+            with _extraction_cache_lock:
+                _extraction_cache[key] = (expires_at, result)
+                if len(_extraction_cache) > EXTRACTION_CACHE_MAX:
+                    # Drop expired entries first, then oldest entries
+                    now_ts = time.monotonic()
+                    expired = [k for k, (exp, _) in _extraction_cache.items() if exp <= now_ts]
+                    for k in expired:
+                        _extraction_cache.pop(k, None)
+                    while len(_extraction_cache) > EXTRACTION_CACHE_MAX:
+                        _extraction_cache.pop(next(iter(_extraction_cache)))
+        return result
 
     @staticmethod
     def resolve_output_filepath(base_filename: str, container: str = "mp4", is_audio_only: bool = False) -> str:

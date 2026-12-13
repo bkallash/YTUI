@@ -293,8 +293,8 @@ class YtDlpApp(App):
         self._apply_appearance()
         self.push_screen("search_screen")
         self._check_ffmpeg()
-        # After the first paint, so the import does not compete with startup rendering.
-        self.set_timer(1.0, self._warm_up_ytdlp)
+        # Shortly after the first paint, so the import finishes before the user pastes a URL.
+        self.set_timer(0.15, self._warm_up_ytdlp)
 
     @work(thread=True, group="startup", exit_on_error=False)
     def _check_ffmpeg(self) -> None:

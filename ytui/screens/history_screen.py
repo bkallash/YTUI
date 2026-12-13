@@ -77,6 +77,8 @@ class HistoryScreen(Screen):
         self._filtered_items: List[HistoryItem] = []
         self._seen_version = -1
         self._clear_requested_at = 0.0
+        self._last_widths: Optional[tuple] = None
+        self._filter_timer = None
 
     @property
     def history_mgr(self) -> HistoryManager:
@@ -104,6 +106,7 @@ class HistoryScreen(Screen):
     def on_mount(self) -> None:
         table = self.query_one("#history-table", DataTable)
         title_w, chan_w = self._text_column_widths()
+        self._last_widths = (title_w, chan_w)
         widths = {**FIXED_WIDTHS, "title": title_w, "channel": chan_w}
         for key, label in (("num", "#"), ("date", "Date"), ("title", "Title"), ("channel", "Channel"), ("duration", "Duration"), ("size", "Size"), ("format", "Format")):
             table.add_column(label, width=widths[key], key=key)
@@ -119,13 +122,20 @@ class HistoryScreen(Screen):
     def on_resize(self, event: Resize) -> None:
         table = self.query_one("#history-table", DataTable)
         if table.columns:
-            table.columns["title"].width, table.columns["channel"].width = self._text_column_widths()
+            widths = self._text_column_widths()
+            if widths == self._last_widths:
+                return
+            self._last_widths = widths
+            table.columns["title"].width, table.columns["channel"].width = widths
             self.populate_history()
 
     def on_screen_resume(self) -> None:
-        self._poll()
+        if self.history_mgr.version != self._seen_version:
+            self.populate_history()
 
     def _poll(self) -> None:
+        if not self.is_current:
+            return
         if self.history_mgr.version != self._seen_version:
             self.populate_history()
 
@@ -138,7 +148,7 @@ class HistoryScreen(Screen):
         self._filtered_items = items
 
         header = f"HISTORY: Showing {len(items)} of {total} downloads (filter: '{markup_safe(query)}')" if query else f"HISTORY: {total} downloads recorded"
-        self.query_one("#history-header-bar", Label).update(header)
+        self.query_one("#history-header-bar", Label).update(header, layout=False)
 
         table = self.query_one("#history-table", DataTable)
         title_w, chan_w = table.columns["title"].width, table.columns["channel"].width
@@ -160,7 +170,13 @@ class HistoryScreen(Screen):
         self.action_open_selected_file()
 
     def on_input_changed(self, event: Input.Changed) -> None:
-        self.populate_history(event.value)
+        if self._filter_timer is not None:
+            self._filter_timer.stop()
+        value = event.value
+        if not value:
+            self.populate_history("")
+        else:
+            self._filter_timer = self.set_timer(0.08, lambda: self.populate_history(value))
 
     def on_input_submitted(self, event: Input.Submitted) -> None:
         self._focus_table()

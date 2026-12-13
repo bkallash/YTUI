@@ -187,6 +187,9 @@ class DownloadManager:
         self._versions = itertools.count(1)
         self._lock = threading.RLock()
         self._save_lock = threading.Lock()
+        self._save_state_lock = threading.Lock()
+        self._save_pending = False
+        self._save_in_flight = False
         self._running: Set[str] = set()
         self._stopped = False
         self._last_save_time = 0.0
@@ -222,12 +225,30 @@ class DownloadManager:
         except Exception as e:
             print(f"Warning: Could not save download queue: {e}", file=sys.stderr)
 
+    def _schedule_save(self) -> None:
+        """Coalesce queue writes onto a background thread so UI actions and downloads never stall on disk I/O."""
+        with self._save_state_lock:
+            self._save_pending = True
+            if self._save_in_flight:
+                return
+            self._save_in_flight = True
+        threading.Thread(target=self._drain_saves, daemon=True, name="queue-saver").start()
+
+    def _drain_saves(self) -> None:
+        while True:
+            with self._save_state_lock:
+                if not self._save_pending:
+                    self._save_in_flight = False
+                    return
+                self._save_pending = False
+            self._save_tasks()
+
     def _touch(self) -> None:
         self.version = next(self._versions)
 
     def _changed(self) -> None:
         self._touch()
-        self._save_tasks()
+        self._schedule_save()
 
     # ------------------------------------------------------------------ queue operations
 
@@ -410,7 +431,7 @@ class DownloadManager:
 
                 self._touch()
                 if time.monotonic() - self._last_save_time > SAVE_INTERVAL:
-                    self._save_tasks()
+                    self._schedule_save()
 
             elif d.get("status") == "finished":
                 stream_total = d.get("total_bytes") or d.get("total_bytes_estimate") or 0
@@ -456,7 +477,13 @@ class DownloadManager:
 
         try:
             task.add_log(f"Starting download: {task.url}")
-            info, ydl = YtDlpEngine.run_with_fallbacks(opts, download, should_stop, lambda msg: task.add_log(f"Notice: {msg} [{failing_stream_label()}]"))
+            info, ydl = YtDlpEngine.run_with_fallbacks(
+                opts,
+                download,
+                should_stop,
+                lambda msg: task.add_log(f"Notice: {msg} [{failing_stream_label()}]"),
+                url=task.url,
+            )
         except Exception as err:
             if should_stop():
                 # pause/cancel already set the status; the task may even be re-queued by now

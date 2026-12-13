@@ -18,7 +18,9 @@ RES_4K_RE = re.compile(r"\b4k\b", re.IGNORECASE)
 RES_2K_RE = re.compile(r"\b2k\b", re.IGNORECASE)
 
 _AUDIO_EXTS = {"mp3", "m4a", "flac", "opus", "wav", "aac", "ogg", "weba"}
+_IMAGE_EXTS = {"mhtml", "jpg", "jpeg", "png", "webp", "gif", "bmp"}
 _NO_CODEC = ("none", "")
+_URL_WRAP_CHARS = "\"'“”‘’<>"
 
 
 def format_bytes(size: Optional[float]) -> str:
@@ -42,9 +44,36 @@ def format_duration(seconds: Optional[float]) -> str:
     return f"{h}:{m:02d}:{s:02d}" if h else f"{m:02d}:{s:02d}"
 
 
+def clean_pasted_text(text: str) -> str:
+    """Extract a clean single-line query or URL from clipboard paste text.
+
+    Handles leading blank lines, surrounding quotes/angle brackets, and URLs embedded in multi-line text.
+    """
+    lines = [line.strip() for line in (text or "").splitlines() if line.strip()]
+    if not lines:
+        return ""
+    for line in lines:
+        if is_url(line):
+            return normalize_url(line)
+    return lines[0]
+
+
+def normalize_url(text: str) -> str:
+    """Strip surrounding whitespace/quotes/brackets and add https:// to scheme-less URLs."""
+    cleaned = (text or "").strip().strip(_URL_WRAP_CHARS).strip()
+    if not cleaned:
+        return ""
+    if URL_RE.match(cleaned) and not cleaned.lower().startswith(("http://", "https://")):
+        return f"https://{cleaned}"
+    return cleaned
+
+
 def is_url(text: str) -> bool:
     """Check whether input text looks like a web URL rather than search keywords."""
-    return bool(URL_RE.match(text.strip()))
+    cleaned = (text or "").strip().strip(_URL_WRAP_CHARS).strip()
+    if not cleaned or any(ch.isspace() for ch in cleaned):
+        return False
+    return bool(URL_RE.match(cleaned))
 
 
 @dataclass
@@ -194,7 +223,7 @@ def _quality_tag(height: int) -> str:
     for minimum, tag in ((2160, "4K"), (1440, "2K"), (1080, "FHD"), (720, "HD")):
         if height >= minimum:
             return f" ({tag})"
-    return f" ({height}p)" if height > 0 else ""
+    return ""
 
 
 def _video_option(f: Dict[str, Any], fid: str, vcodec: str, acodec: str, height: int) -> FormatOption:
@@ -233,7 +262,8 @@ def _audio_option(f: Dict[str, Any], fid: str, acodec: str, bitrate: int) -> For
     ext = str(f.get("ext") or "").lower().strip()
     size = f.get("filesize") or f.get("filesize_approx")
     format_note = str(f.get("format_note") or "").strip()
-    lang = str(f.get("language") or f.get("language_preference") or "").strip()
+    raw_lang = f.get("language")
+    lang = raw_lang.strip() if isinstance(raw_lang, str) else ""
     channels = f.get("audio_channels")
     codec_short = acodec.split(".")[0] if acodec not in _NO_CODEC else (ext.upper() or "Audio")
 
@@ -286,13 +316,20 @@ def parse_formats(formats: List[Dict[str, Any]]) -> Tuple[List[FormatOption], Li
         if not fid:
             continue
         vcodec, acodec = _codec(f.get("vcodec")), _codec(f.get("acodec"))
+        ext = str(f.get("ext") or "").lower().strip()
+        protocol = str(f.get("protocol") or "").lower().strip()
+        format_note_lower = str(f.get("format_note") or "").lower()
+        # Skip YouTube storyboards (mhtml / sb0..sb3) and thumbnail-only image entries.
+        if vcodec in _NO_CODEC and acodec in _NO_CODEC and (
+            ext in _IMAGE_EXTS or protocol == "mhtml" or "storyboard" in format_note_lower or fid.lower().startswith("sb")
+        ):
+            continue
         height = extract_height(f)
         has_video = vcodec not in _NO_CODEC or height > 0
-        ext = str(f.get("ext") or "").lower().strip()
         size = f.get("filesize") or f.get("filesize_approx") or 0
         if has_video:
             videos.append(((height, f.get("tbr") or 0, f.get("fps") or 0, size), f, fid, vcodec, acodec, height))
-        is_audio = acodec not in _NO_CODEC or ext in _AUDIO_EXTS or "audio" in fid.lower() or "audio" in str(f.get("format_note") or "").lower()
+        is_audio = acodec not in _NO_CODEC or ext in _AUDIO_EXTS or "audio" in fid.lower() or "audio" in format_note_lower
         if is_audio:
             bitrate = _audio_bitrate(f, has_video)
             audios.append(((bitrate, size), f, fid, acodec, bitrate))
@@ -315,7 +352,9 @@ def parse_formats(formats: List[Dict[str, Any]]) -> Tuple[List[FormatOption], Li
         if fid in seen_ids:
             continue
         option = _audio_option(f, fid, acodec, bitrate)
-        key = (round(bitrate / 16) * 16 if bitrate > 0 else 0, option.ext, option.acodec, str(f.get("language") or f.get("language_preference") or "").lower(), f.get("audio_channels") or 2)
+        raw_lang = f.get("language")
+        lang_key = raw_lang.strip().lower() if isinstance(raw_lang, str) else ""
+        key = (round(bitrate / 16) * 16 if bitrate > 0 else 0, option.ext, option.acodec, lang_key, f.get("audio_channels") or 2)
         if key in seen_keys and len(seen_keys) > 12:
             continue
         seen_keys.add(key)

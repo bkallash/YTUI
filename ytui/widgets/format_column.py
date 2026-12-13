@@ -97,6 +97,8 @@ class FormatColumnView(Vertical):
         if idx == self._silent_idx:  # programmatic move already handled by the screen
             self._silent_idx = None
             return
+        if idx == self.selected_idx:
+            return
         if self._select(idx):
             self.post_message(self.SelectedChanged(self.column_type, self.options[idx]))
 

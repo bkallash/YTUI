@@ -10,6 +10,7 @@ from textual.containers import Horizontal, Vertical
 from textual.events import Resize
 from textual.screen import Screen
 from textual.widgets import DataTable, Footer, Header, Label, ProgressBar, RichLog
+from textual.worker import get_current_worker
 
 from ..formats import format_bytes
 from ..history import HistoryManager
@@ -136,6 +137,7 @@ class DownloadScreen(Screen):
         self._label_cache: Dict[str, str] = {}
         self._log_task_id: Optional[str] = None
         self._shown_log_total = 0
+        self._last_widths: Optional[Dict[str, int]] = None
 
     @property
     def manager(self):
@@ -166,6 +168,7 @@ class DownloadScreen(Screen):
     def on_mount(self) -> None:
         table = self.query_one("#queue-table", DataTable)
         widths = self._column_widths()
+        self._last_widths = widths
         for key, label in (("num", "#"), ("status", "Status"), ("title", "Title"), ("format", "Format"), ("prog", "Prog"), ("speed", "Speed"), ("eta", "ETA"), ("size", "Size")):
             table.add_column(label, width=widths[key], key=key)
         self.set_interval(POLL_INTERVAL, self._poll)
@@ -175,6 +178,8 @@ class DownloadScreen(Screen):
         self.refresh_table()
 
     def _poll(self) -> None:
+        if not self.is_current:
+            return
         if self.manager.version != self._seen_version:
             self.refresh_table()
 
@@ -187,7 +192,11 @@ class DownloadScreen(Screen):
     def on_resize(self, event: Resize) -> None:
         table = self.query_one("#queue-table", DataTable)
         if table.columns:
-            for key, width in self._column_widths().items():
+            widths = self._column_widths()
+            if widths == self._last_widths:
+                return
+            self._last_widths = widths
+            for key, width in widths.items():
                 table.columns[key].width = width
             self._row_cache.clear()  # titles are truncated to the column width
             self.refresh_table()
@@ -258,7 +267,9 @@ class DownloadScreen(Screen):
                         if value != previous:
                             table.update_cell(t.id, column, value)
 
-        if tasks and not any(t.id == self.selected_task_id for t in tasks):
+        if not tasks:
+            self.selected_task_id = None
+        elif not any(t.id == self.selected_task_id for t in tasks):
             self.selected_task_id = tasks[min(max(table.cursor_row, 0), len(tasks) - 1)].id
         self._update_selected_details()
 
@@ -270,7 +281,14 @@ class DownloadScreen(Screen):
 
     def _update_selected_details(self) -> None:
         task = self.manager.get_task(self.selected_task_id) if self.selected_task_id else None
+        pbar = self.query_one("#inspector-pbar", ProgressBar)
         if not task:
+            self._set_label("#inspector-title-line", "No download selected")
+            self._set_label("#inspector-meta-row", "Select a task from the queue above to inspect live details.")
+            if pbar.progress != 0:
+                pbar.progress = 0
+            self._set_label("#inspector-stats-label", "0.0% (-- / --)")
+            self._set_label("#inspector-status-banner", "Status: IDLE")
             return
         self._set_label("#inspector-title-line", f"[bold]{markup_safe(task.title)}[/]  [dim]• {markup_safe(task.uploader)} • {task.duration_str}[/]")
         _, style, banner = STATUS_DISPLAY[task.status]
@@ -280,7 +298,8 @@ class DownloadScreen(Screen):
             f"Audio: [bold]{markup_safe(task.audio_format_label or task.audio_format)}[/] | "
             f"Container: [bold green].{task.container.upper()}[/] | Status: [{style}]{task.status.value}[/]",
         )
-        self.query_one("#inspector-pbar", ProgressBar).progress = task.progress_percent
+        if pbar.progress != task.progress_percent:
+            pbar.progress = task.progress_percent
         speed = f" | [bold cyan]{task.speed_str}[/]" if task.speed_str not in ("", "--") else ""
         eta = f" | ETA: [bold]{task.eta_str}[/]" if task.eta_str not in ("", "--") else ""
         total = format_bytes(task.total_bytes) if task.total_bytes > 0 else "--"
@@ -365,12 +384,24 @@ class DownloadScreen(Screen):
 
     @work(exclusive=True, thread=True, group="edit-format")
     def _load_formats_for_edit(self, task_id: str, url: str) -> None:
+        worker = get_current_worker()
         try:
-            extraction = YtDlpEngine.extract_info(url, config=self.app.config)
+            extraction = YtDlpEngine.extract_info(
+                url,
+                config=self.app.config,
+                should_stop=lambda: worker.is_cancelled,
+            )
         except Exception as err:
-            self.app.call_from_thread(self.notify, f"Could not load formats: {markup_safe(str(err))}", severity="error")
+            if not worker.is_cancelled:
+                self.app.call_from_thread(self.notify, f"Could not load formats: {markup_safe(str(err))}", severity="error")
             return
-        self.app.call_from_thread(lambda: self.app.push_screen(FormatScreen(extraction, editing_task_id=task_id)))
+        if worker.is_cancelled:
+            return
+        self.app.call_from_thread(self._open_edit_format_screen, extraction, task_id)
+
+    def _open_edit_format_screen(self, extraction, task_id: str) -> None:
+        if self.app.screen is self:
+            self.app.push_screen(FormatScreen(extraction, editing_task_id=task_id))
 
     def action_toggle_logs(self) -> None:
         self.is_log_visible = not self.is_log_visible

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "ytui-media"
-version = "0.2.1"
+version = "0.2.2"
 description = "A sleek, keyboard-driven Terminal User Interface (TUI) client and download manager for yt-dlp"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -40,7 +40,7 @@ classifiers = [
 dependencies = [
     "textual>=0.80.0",
     "rich>=13.0.0",
-    "yt-dlp>=2024.0.0",
+    "yt-dlp[default]>=2025.12.0",
     "mutagen>=1.47.0",
     "arabic-reshaper>=3.0.0",
     "python-bidi>=0.4.2"

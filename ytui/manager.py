@@ -1,6 +1,7 @@
 """Concurrent download queue with persistence, pause/resume, and network resilience."""
 
 import itertools
+import re
 import sys
 import threading
 import time
@@ -17,6 +18,7 @@ from .ytdlp_engine import YtDlpEngine
 
 MAX_TASK_LOGS = 300
 SAVE_INTERVAL = 5.0  # seconds between queue saves during active downloads
+_ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
 
 
 class DownloadStatus(str, Enum):
@@ -88,7 +90,7 @@ class DownloadTask:
         return self.video_format == "none"
 
     def add_log(self, text: str) -> None:
-        clean = text.strip()
+        clean = _ANSI_RE.sub("", text).strip()
         if not clean:
             return
         with self._lock:

@@ -396,7 +396,7 @@ class SettingsScreen(Screen):
             return
         self.app.call_from_thread(self.notify, "Running yt-dlp self-update...", title="Updating")
         try:
-            res = subprocess.run([sys.executable, "-m", "pip", "install", "--upgrade", "yt-dlp"], capture_output=True, text=True, timeout=120)
+            res = subprocess.run([sys.executable, "-m", "pip", "install", "--upgrade", "yt-dlp[default]"], capture_output=True, text=True, timeout=120)
         except Exception as e:
             self.app.call_from_thread(self.notify, f"Update failed: {markup_safe(str(e))}", title="Error", severity="error")
             return

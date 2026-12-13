@@ -46,6 +46,7 @@ _CLIENT_ERROR_HINTS = (
     "forbidden",
     "sign in",
     "not a bot",
+    "page needs to be reloaded",
     "requested format is not available",
     "no video formats found",
     "only images are available",
@@ -54,6 +55,19 @@ _CLIENT_ERROR_HINTS = (
     "failed to extract any player response",
     "http error 429",
 )
+
+
+def _jsless_youtube_clients() -> List[str]:
+    """Return yt-dlp's built-in JS-less YouTube client(s) (e.g. ['visionos'] or ['android_vr'])."""
+    try:
+        from yt_dlp.extractor.youtube import YoutubeIE
+
+        clients = getattr(YoutubeIE, "_DEFAULT_JSLESS_CLIENTS", None)
+        if clients:
+            return list(clients)
+    except Exception:
+        pass
+    return []
 
 
 def is_youtube_url(url: Optional[str]) -> bool:
@@ -244,17 +258,33 @@ class YtDlpEngine:
 
         if (url is None or is_youtube_url(url)) and is_client_error(last_error):
             has_cookies = "cookiefile" in opts or "cookiesfrombrowser" in opts
+            yt_opts = (opts.get("extractor_args") or {}).get("youtube") or {}
+            started_with_custom_client = bool(yt_opts.get("player_client"))
+            is_403 = "403" in str(last_error).lower() or "forbidden" in str(last_error).lower()
             if has_cookies:
                 fallbacks = (
+                    ("web_embedded, web", {"player_client": ["web_embedded", "web"], "skip": ["translated_subs"]}, True),
                     ("tv, web_safari", {"player_client": ["tv", "web_safari"], "skip": ["translated_subs"]}, True),
-                    ("web, web_embedded", {"player_client": ["web", "web_embedded"], "skip": ["translated_subs"]}, True),
+                )
+            elif started_with_custom_client:
+                # Primary used a fast JS-less client; try yt-dlp's full default next, then explicit fallbacks.
+                fallbacks = (
+                    ("default (full)", {"skip": ["translated_subs"]}, True),
+                    ("web_embedded, web", {"player_client": ["web_embedded", "web"], "skip": ["translated_subs"]}, True),
+                    ("tv, web_safari", {"player_client": ["tv", "web_safari"], "skip": ["translated_subs"]}, True),
+                )
+            elif is_403:
+                # Default client's stream URL returned 403; switch clients immediately instead of repeating default.
+                fallbacks = (
+                    ("web_embedded, web", {"player_client": ["web_embedded", "web"], "skip": ["translated_subs"]}, True),
+                    ("default (with HLS)", {"skip": ["translated_subs"]}, True),
+                    ("tv, web_safari", {"player_client": ["tv", "web_safari"], "skip": ["translated_subs"]}, True),
                 )
             else:
                 fallbacks = (
-                    ("android_vr (fresh session)", {"player_client": ["android_vr"], "skip": ["hls", "translated_subs"]}, False),
                     ("default (full)", {"skip": ["translated_subs"]}, True),
-                    ("tv, web_safari", {"player_client": ["tv", "web_safari"], "skip": ["translated_subs"]}, True),
                     ("web_embedded, web", {"player_client": ["web_embedded", "web"], "skip": ["translated_subs"]}, True),
+                    ("tv, web_safari", {"player_client": ["tv", "web_safari"], "skip": ["translated_subs"]}, True),
                 )
             for label, yt_args, use_ejs in fallbacks:
                 if should_stop():
@@ -400,6 +430,12 @@ class YtDlpEngine:
             "retries": 2,
             "extractor_retries": 1,
         }
+        if is_youtube_url(normalized_url) and "cookiefile" not in opts and "cookiesfrombrowser" not in opts:
+            # Prefer yt-dlp's JS-less client (e.g. visionos) for fast ~1.5s metadata/format listing;
+            # falls back automatically to full default if unavailable or rate-limited.
+            jsless = _jsless_youtube_clients()
+            if jsless:
+                opts = _with_youtube_args(opts, {"player_client": jsless, "skip": ["hls", "translated_subs"]}, use_remote_ejs=False)
         if is_youtube_mix_watch_url(normalized_url):
             # Auto-generated YouTube Radio/Mix (&list=RD...) on a video URL would otherwise
             # paginate hundreds of tracks for 15+ seconds instead of extracting the video.
@@ -549,7 +585,7 @@ class YtDlpEngine:
             "fragment_retries": config.fragment_retries,
             "socket_timeout": 30,
             "ignoreerrors": False,  # fatal stream errors must raise so they can be reported
-            "no_color": True,
+            "color": {"stdout": "never", "stderr": "never"},
         }
         rate = parse_rate_limit(config.rate_limit)
         if rate:
